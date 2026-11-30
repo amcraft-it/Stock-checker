@@ -120,6 +120,8 @@
     .estat{display:inline-block;font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:100px;margin-left:6px}
     .estat.exp{background:var(--red-soft);color:var(--red)}
     .estat.soon{background:var(--amber-soft);color:var(--amber)}
+    .usedpill{display:inline-block;font-size:10px;font-weight:600;padding:1px 6px;border-radius:100px;background:var(--amber-soft);color:var(--amber);margin-left:4px;cursor:help}
+    .loccell{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
     .lowpill{display:inline-block;font-size:10px;font-weight:600;padding:1px 6px;border-radius:100px;background:var(--amber-soft);color:var(--amber);margin-left:6px}
     tr.row.is-expired td{background:linear-gradient(90deg,var(--red-soft),transparent 40%)}
     .batchbtn{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--txt);background:none;border:none;cursor:pointer;padding:0;display:inline-flex;align-items:center;gap:5px}
@@ -210,6 +212,7 @@
 var API_URL='https://script.google.com/macros/s/AKfycbzLpoK6SNLJnIbnNQRHtbsbnCxrfk9STTO1XesLduqp4pd9xHwOVN7NQU_8WhRDbxtJBQ/exec';
 var NCOLS=10;
 var allOn=false,cbId=0;
+var searchMode='item';          // 'item' (code/name) or 'batch' (batch/serial) — set by the server
 var rawRows=[];                 // rows from server (per location)
 var view={mode:'onhand',group:'flat',expiry:'all',sort:{key:'onhand',dir:'desc'}};
 var expanded={};                // rowKey -> bool
@@ -271,6 +274,7 @@ function doSearch(){
     if(!res.success){showMsg(res.error,'err');return}
     if(res.warnings&&res.warnings.length)showWarn(res.warnings);
     rawRows=res.data||[];expanded={};
+    searchMode=(res.meta&&res.meta.mode)||'item';
     if(rawRows.length===0){showEmpty();return}
     setView(view.mode,true);
     $('controls').style.display='flex';$('efilter').style.display='flex';$('summary').style.display='grid';
@@ -298,8 +302,8 @@ function derive(){
     var byItem={};
     rawRows.forEach(function(r){
       var k=r.itemcode;
-      if(!byItem[k])byItem[k]={itemcode:r.itemcode,itemname:r.itemname,unit:r.unit,group:r.group,onhand:0,available:r.available,ordered:r.ordered,minlevel:r.minlevel,bestbefore:'',_locs:[],batches:[],serials:[],serialnr:''};
-      var b=byItem[k];b.onhand+=r.onhand||0;
+      if(!byItem[k])byItem[k]={itemcode:r.itemcode,itemname:r.itemname,unit:r.unit,group:r.group,onhand:0,available:r.available,ordered:r.ordered,minlevel:r.minlevel,bestbefore:'',_locs:[],batches:[],serials:[],serialnr:'',inclUsedUp:false};
+      var b=byItem[k];b.onhand+=r.onhand||0;if(r.inclUsedUp)b.inclUsedUp=true;
       b._locs.push({location:r.location,onhand:r.onhand});
       if(r.bestbefore&&(!b.bestbefore||new Date(r.bestbefore)<new Date(b.bestbefore)))b.bestbefore=r.bestbefore;
       (r.batches||[]).forEach(function(x){b.batches.push(x)});
@@ -357,26 +361,32 @@ function renderHead(){
   var loc=view.group==='roll'?'Locations':'Location';
   var cols=[
     ['itemcode','Item code',''],['itemname','Item name',''],
-    ['onhand','On hand','num'],['available','Available','num'],
+    ['onhand',searchMode==='batch'?'Batch qty':'On hand','num'],['available','Available','num'],
     ['unit','Unit',''],['group','Group',''],
     ['location',loc,''],['bestbefore','Best before',''],['batchnr','Batch',''],['serialnr','Serial','']
   ];
-  $('rHead').innerHTML='<tr>'+cols.map(function(c){return '<th class="'+c[2]+'" onclick="sortBy(\''+c[0]+'\')">'+esc(c[1])+arw(c[0])+'</th>'}).join('')+'</tr>';
+  var tips={
+    onhand:searchMode==='batch'?'Quantity in stock for this batch (from MONEO batch info)':'On hand in this location',
+    available:searchMode==='batch'?'Not shown for batch/serial searches':'Company-wide available for the item, not per location'
+  };
+  $('rHead').innerHTML='<tr>'+cols.map(function(c){return '<th class="'+c[2]+'"'+(tips[c[0]]?' title="'+esc(tips[c[0]])+'"':'')+' onclick="sortBy(\''+c[0]+'\')">'+esc(c[1])+arw(c[0])+'</th>'}).join('')+'</tr>';
 }
 
 function renderBody(rows){
   var tb=$('rBody');tb.innerHTML='';
   if(rows.length===0){tb.innerHTML='<tr><td colspan="'+NCOLS+'" style="text-align:center;color:var(--txt3);padding:30px">No rows match the current filter.</td></tr>';return}
   rows.forEach(function(r,i){
-    var key=(r.itemcode||'')+'|'+(r.location||i);
+    var key=(r.itemcode||'')+'|'+(view.group==='roll'?'':(r.location||i))+'|'+(view.group==='roll'?'':(r.batchnr||''));
     var d=daysUntil(r.bestbefore);
     var estat='';if(d!=null){if(d<0)estat='<span class="estat exp">Expired</span>';else if(d<=30)estat='<span class="estat soon">'+d+'d</span>'}
-    var low=(r.minlevel>0&&(r.onhand||0)<r.minlevel)?'<span class="lowpill">low</span>':'';
+    // Min level is item-wide, so only compare it against the summed view.
+    var low=(view.group==='roll'&&searchMode==='item'&&r.minlevel>0&&(r.onhand||0)<r.minlevel)?'<span class="lowpill" title="Below min level (sum of selected locations)">low</span>':'';
+    var usedUp=r.inclUsedUp?'<span class="usedpill" title="This batch also sits in USED_UP. MONEO does not split batch quantity by location, so this number may include used-up stock.">incl. used-up</span>':'';
     var availCls=r.available==null?'zero':(r.available>0?'pos':(r.available<0?'neg':'zero'));
     var availTxt=r.available==null?'—':fmtQty(r.available);
     var locCell=view.group==='roll'
-      ? '<button class="locbtn" onclick="toggle(\''+esc(key)+'\')">'+r._locs.length+' location'+(r._locs.length===1?'':'s')+'</button>'
-      : '<span class="badge">'+esc(r.location)+'</span>';
+      ? '<span class="loccell"><button class="locbtn" onclick="toggle(\''+esc(key)+'\')">'+r._locs.length+(searchMode==='batch'?' batch':' location')+(r._locs.length===1?'':(searchMode==='batch'?'es':'s'))+'</button>'+usedUp+'</span>'
+      : '<span class="loccell">'+(r.locations||[r.location]).map(function(n){return '<span class="badge">'+esc(n)+'</span>'}).join('')+usedUp+'</span>';
     var nBatch=(r.batches||[]).length;
     var batchCell=nBatch>0
       ? '<button class="batchbtn" onclick="toggle(\''+esc(key)+'\')">'+esc(r.batches[0].batchnr||r.batchnr||'—')+(nBatch>1?' <span class="more">+'+(nBatch-1)+'</span>':'')+'</button>'
@@ -404,14 +414,15 @@ function renderBody(rows){
       var det=document.createElement('tr');det.className='detail';
       var inner='';
       if(view.group==='roll'){
-        inner+=r._locs.map(function(l){return '<div class="bpill">'+esc(l.location)+' <span class="bd">'+fmtQty(l.onhand)+'</span></div>'}).join('');
+        if(searchMode==='item')inner+=r._locs.map(function(l){return '<div class="bpill">'+esc(l.location)+' <span class="bd">'+fmtQty(l.onhand)+'</span></div>'}).join('');
       }
       var seen={};
-      (r.batches||[]).forEach(function(b){
+      (r.batches||[]).forEach(function(b,bi){
         var kk=(b.batchnr||'')+'|'+(b.validuntil||'')+'|'+(b.serial||'');if(seen[kk])return;seen[kk]=1;
         inner+='<div class="bpill">'+esc(b.batchnr||'—')+
           (b.serial?' <span class="sn">SN '+esc(b.serial)+'</span>':'')+
-          (b.validuntil?' <span class="bd">'+fmtDate(b.validuntil)+'</span>':'')+'</div>';
+          (b.validuntil?' <span class="bd">'+fmtDate(b.validuntil)+'</span>':'')+
+          (view.group==='roll'&&searchMode==='batch'&&r._locs[bi]?' <span class="bd">'+fmtQty(r._locs[bi].onhand)+' @ '+esc(r._locs[bi].location)+'</span>':'')+'</div>';
       });
       if(!inner)inner='<span style="color:var(--txt3);font-size:12px">No batch detail.</span>';
       det.innerHTML='<td colspan="'+NCOLS+'"><div class="detail-inner">'+inner+'</div></td>';
@@ -425,11 +436,11 @@ function toggle(key){expanded[key]=!expanded[key];render()}
 function exportCSV(){
   var rows=derive();
   if(!rows.length){showMsg('Nothing to export.','err');return}
-  var head=['Item code','Item name','On hand','Available','Ordered','Min level','Unit','Group','Location(s)','Best before','Batch','Serial(s)'];
+  var head=['Item code','Item name',searchMode==='batch'?'Batch qty':'On hand','Available','Ordered','Min level','Unit','Group','Location(s)','Best before','Batch','Serial(s)','Incl. used-up'];
   var lines=[head.join(',')];
   rows.forEach(function(r){
     var loc=view.group==='roll'?r._locs.map(function(l){return l.location}).join(' / '):r.location;
-    var cells=[r.itemcode,r.itemname,fmtQty(r.onhand),r.available==null?'':fmtQty(r.available),r.ordered==null?'':fmtQty(r.ordered),r.minlevel==null?'':fmtQty(r.minlevel),r.unit,r.group,loc,r.bestbefore||'',r.batchnr||((r.batches&&r.batches[0])?r.batches[0].batchnr:''),(r.serials||[]).join(' / ')];
+    var cells=[r.itemcode,r.itemname,fmtQty(r.onhand),r.available==null?'':fmtQty(r.available),r.ordered==null?'':fmtQty(r.ordered),r.minlevel==null?'':fmtQty(r.minlevel),r.unit,r.group,loc,r.bestbefore||'',r.batchnr||((r.batches&&r.batches[0])?r.batches[0].batchnr:''),(r.serials||[]).join(' / '),r.inclUsedUp?'yes':''];
     lines.push(cells.map(csvCell).join(','));
   });
   var blob=new Blob([lines.join('\r\n')],{type:'text/csv;charset=utf-8;'});
