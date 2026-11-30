@@ -1,840 +1,452 @@
-/**
- * Stock Checker — MONEO backend (Google Apps Script)
- * ---------------------------------------------------
- * Rewrite goals:
- *   - Never silently drop stock. Rate-limit (439) is surfaced + retried, never returned as 0.
- *   - No 500-record cap. The item catalogue is fully paginated and cached.
- *   - Batched MONEO calls: one stock call per LOCATION for all matched codes,
- *     instead of one call per item per location.
- *   - Availability (free-to-plan) via stock.getItemDeficiencyInfo.
- *   - Expiry + serial numbers pulled in one batched batchinfo read per search.
- *   - Failures degrade with warnings instead of masquerading as "no results".
- *
- * Serial numbers: stored on the batch record in stock.batchinfo as the custom
- * field cust_serial_number. (batchinfo.sernr is MONEO's internal record nr — NOT the serial.)
- *
- * Transport stays JSONP (doGet) to bypass CORS, same as before.
- */
-
-// ---------- CONFIG ----------
-const MONEO_APP_URL     = "https://api.moneo.lv/FDF3D5CB-368AD681-0716E5C2-BACD8133-F971F908/api/v2";
-const MONEO_APP_KEY     = "LYGO_Epp4AOnrXoQr2a6LQ";
-const MONEO_APP_COMPUID = "FDF3D5CB-368AD681-0716E5C2-BACD8133-F971F908";
-
-const PAGE_SIZE        = 500;   // records per catalogue page
-const MATCH_CAP        = 150;   // max matched items carried into stock lookups
-const ITEM_CACHE_TTL   = 600;   // item catalogue cache, seconds
-const LOC_CACHE_TTL    = 600;   // locations cache, seconds
-const BATCH_CACHE_TTL  = 120;   // batch catalogue cache (for batch/serial search), seconds
-const MAX_RETRIES      = 4;     // on 439/429
-
-const SERIAL_FIELD = 'cust_serial_number';
-const BATCH_FIELDS = ['batchnr', 'validuntil', 'instock', 'locations', 'itemcode', SERIAL_FIELD];
-
-// ---------- ENTRY POINTS (JSONP) ----------
-function doGet(e) {
-  var params = (e && e.parameter) ? e.parameter : {};
-  var callback = params.callback || '';
-  var result = handleAction(params.action || '', params);
-  var json = JSON.stringify(result);
-  if (callback) {
-    return ContentService.createTextOutput(callback + '(' + json + ')')
-      .setMimeType(ContentService.MimeType.JAVASCRIPT);
-  }
-  return ContentService.createTextOutput(json).setMimeType(ContentService.MimeType.JSON);
-}
-
-function doPost(e) {
-  var body = {};
-  try { body = JSON.parse(e.postData.contents); }
-  catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({success:false, error:'Invalid JSON'}))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-  var result = handleAction(body.action || '', body);
-  return ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON);
-}
-
-function handleAction(action, params) {
-  try {
-    switch (action) {
-      case 'getLocations':
-        return {success:true, data:getAllLocations()};
-      case 'searchStock':
-        var locs = params.locations || [];
-        if (typeof locs === 'string') locs = locs ? locs.split(',') : [];
-        return searchStock(params.itemCode||'', params.itemName||'', locs, params.batchNr||'', params.serialNr||'');
-      default:
-        return {success:false, error:'Unknown action: ' + action};
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <script src="https://amcraft-it.github.io/auth/auth.js"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Stock Checker — AM Craft</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root{
+      --navy:#0E1165;--navy-mid:#1a1d8a;--accent:#3b82f6;--accent-soft:rgba(59,130,246,.08);
+      --teal:#0E7C7B;--teal-soft:#e3f4f3;--teal-txt:#0a5a59;
+      --amber:#b45309;--amber-soft:#fef4e6;--amber-line:#fcd9a3;
+      --red:#dc2626;--red-soft:#fef2f2;--red-line:#fecaca;
+      --surface:#fff;--bg:#f4f5fa;--bg-warm:#f8f9fc;--border:#e2e5f1;--border-light:#eef0f6;
+      --txt:#1a1c3d;--txt2:#5c5f7e;--txt3:#9194ab;--tag-bg:#eef0ff;--tag-txt:#4338ca;
+      --blue-bg:#eff6ff;--shadow-s:0 1px 3px rgba(14,17,101,.05);--r:10px;--r-lg:16px
     }
-  } catch (err) {
-    return {success:false, error: err.message};
-  }
-}
+    *{margin:0;padding:0;box-sizing:border-box}
+    body{font-family:'DM Sans',system-ui,sans-serif;background:var(--bg);color:var(--txt);min-height:100vh;-webkit-font-smoothing:antialiased}
+    .topbar{background:var(--navy);height:54px;padding:0 28px;display:flex;align-items:center;gap:11px;position:sticky;top:0;z-index:100}
+    .topbar-icon{width:26px;height:26px;background:rgba(255,255,255,.12);border-radius:5px;display:grid;place-items:center}
+    .topbar-icon svg{width:14px;height:14px;fill:#fff}
+    .topbar h1{font-size:14.5px;font-weight:600;color:#fff;letter-spacing:-.01em}
+    .topbar .pill{font-size:10.5px;font-weight:600;letter-spacing:.05em;color:rgba(255,255,255,.5);background:rgba(255,255,255,.08);padding:3px 8px;border-radius:4px}
+    .main{max-width:1440px;margin:0 auto;padding:26px 28px 64px}
+    .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-lg);box-shadow:var(--shadow-s);padding:24px 28px 28px;margin-bottom:20px}
+    .card-head{display:flex;align-items:baseline;gap:10px;margin-bottom:20px}
+    .card-head h2{font-size:15.5px;font-weight:700;letter-spacing:-.01em}
+    .card-head .sub{font-size:12.5px;color:var(--txt3);margin-left:auto}
+    .fields{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px}
+    .fld{display:flex;flex-direction:column;gap:5px}
+    .fld-label{font-size:11.5px;font-weight:600;color:var(--txt2)}
+    .fld-input{font-family:'JetBrains Mono',monospace;font-size:13.5px;padding:10px 13px;border:1.5px solid var(--border);border-radius:6px;background:var(--surface);color:var(--txt);outline:none;transition:border-color .15s,box-shadow .15s}
+    .fld-input::placeholder{font-family:'DM Sans',sans-serif;font-size:12.5px;color:var(--txt3)}
+    .fld-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+    .loc-panel{background:var(--bg-warm);border:1px solid var(--border-light);border-radius:var(--r);padding:14px 18px;margin-bottom:20px}
+    .loc-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+    .loc-toggle{font-size:12px;font-weight:600;color:var(--accent);background:none;border:none;cursor:pointer;padding:3px 7px;border-radius:4px;transition:background .15s}
+    .loc-toggle:hover{background:var(--accent-soft)}
+    .loc-grid{display:flex;flex-wrap:wrap;gap:7px;max-height:150px;overflow-y:auto;padding:2px 0}
+    .loc-grid::-webkit-scrollbar{width:4px}.loc-grid::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
+    .chip{display:flex;align-items:center;gap:6px;padding:6px 13px;border:1.5px solid var(--border);border-radius:100px;cursor:pointer;background:var(--surface);transition:all .12s;user-select:none}
+    .chip:hover{border-color:var(--accent)}
+    .chip.on{background:var(--tag-bg);border-color:var(--tag-txt);color:var(--tag-txt)}
+    .chip .dot{width:5px;height:5px;border-radius:50%;background:var(--border)}
+    .chip.on .dot{background:var(--tag-txt)}
+    .chip span{font-size:12.5px;font-weight:500;white-space:nowrap}
+    .chip input{display:none}
+    .loc-msg{font-size:12.5px;color:var(--txt3);padding:10px 0}
+    .actions{display:flex;align-items:center;gap:12px}
+    .btn{font-family:'DM Sans',sans-serif;font-size:13.5px;font-weight:600;padding:11px 26px;border:none;border-radius:6px;cursor:pointer;display:flex;align-items:center;gap:7px;transition:background .15s,transform .1s}
+    .btn-primary{background:var(--navy);color:#fff}
+    .btn-primary:hover:not(:disabled){background:var(--navy-mid);transform:translateY(-1px)}
+    .btn-primary:active:not(:disabled){transform:translateY(0)}
+    .btn-primary:disabled{opacity:.45;cursor:not-allowed}
+    .btn-primary svg{width:15px;height:15px}
+    .btn-ghost{background:none;color:var(--txt3);padding:8px 12px}
+    .btn-ghost:hover{color:var(--txt2);background:var(--bg-warm)}
 
-// ---------- MONEO TRANSPORT ----------
-/**
- * POST to MONEO with retry/backoff on rate limits.
- * Throws Error('RATE_LIMIT') if still throttled after MAX_RETRIES,
- * or Error('HTTP <code>') on other non-200s. Never returns a fake value.
- */
-function moneoFetch(path, payload) {
-  var url = MONEO_APP_URL + path;
-  var options = {
-    method: 'post',
-    contentType: 'application/json',
-    headers: {'Authorization': MONEO_APP_KEY},
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
-  };
-  var attempt = 0;
-  while (true) {
-    var response = UrlFetchApp.fetch(url, options);
-    var code = response.getResponseCode();
-    if (code === 200) {
-      return JSON.parse(response.getContentText());
+    .msg{padding:12px 16px;border-radius:var(--r);font-size:13.5px;font-weight:500;margin-bottom:18px;display:none;align-items:flex-start;gap:9px}
+    .msg svg{width:16px;height:16px;flex:none;margin-top:1px}
+    .msg.err{display:flex;background:var(--red-soft);border:1px solid var(--red-line);color:#991b1b}
+    .msg.warn{display:flex;background:var(--amber-soft);border:1px solid var(--amber-line);color:#92400e;flex-direction:column;gap:4px}
+    .msg.warn ul{margin:0;padding-left:18px;font-weight:400}
+    .loader{display:none;align-items:center;justify-content:center;gap:10px;padding:30px;color:var(--txt3);font-size:13.5px}
+    .spin{width:18px;height:18px;border:2.5px solid var(--border);border-top-color:var(--navy);border-radius:50%;animation:spin .65s linear infinite}
+    @keyframes spin{to{transform:rotate(360deg)}}
+
+    /* Summary tiles */
+    .summary{display:none;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px}
+    .tile{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:16px 18px}
+    .tile .k{font-size:12px;color:var(--txt2);font-weight:500;margin-bottom:7px}
+    .tile .v{font-family:'JetBrains Mono',monospace;font-size:23px;font-weight:600;color:var(--navy);letter-spacing:-.02em;line-height:1}
+    .tile .v small{font-size:12px;color:var(--txt3);font-weight:500;margin-left:5px;letter-spacing:0}
+    .tile.tile-amber{border-color:var(--amber-line);background:var(--amber-soft)}
+    .tile.tile-amber .v{color:var(--amber)}
+    .tile.tile-red{border-color:var(--red-line);background:var(--red-soft)}
+    .tile.tile-red .v{color:var(--red)}
+
+    /* Controls bar */
+    .controls{display:none;flex-wrap:wrap;align-items:center;gap:12px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-lg) var(--r-lg) 0 0;border-bottom:none;padding:14px 20px}
+    .seg{display:inline-flex;background:var(--bg-warm);border:1px solid var(--border);border-radius:7px;padding:3px}
+    .seg button{font-family:inherit;font-size:12.5px;font-weight:600;color:var(--txt2);background:none;border:none;padding:6px 13px;border-radius:5px;cursor:pointer;transition:all .12s}
+    .seg button.on{background:var(--surface);color:var(--navy);box-shadow:var(--shadow-s)}
+    .ctl-label{font-size:11.5px;color:var(--txt3);font-weight:600;margin-right:-4px}
+    .qfilter{flex:1;min-width:150px;font-family:'JetBrains Mono',monospace;font-size:12.5px;padding:8px 12px;border:1.5px solid var(--border);border-radius:6px;outline:none;transition:border-color .15s}
+    .qfilter::placeholder{font-family:'DM Sans',sans-serif;color:var(--txt3)}
+    .qfilter:focus{border-color:var(--accent)}
+    .btn-csv{font-size:12.5px;font-weight:600;color:var(--teal-txt);background:var(--teal-soft);border:1px solid #bfe3e1;padding:8px 14px;border-radius:6px;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background .15s}
+    .btn-csv:hover{background:#d3edec}
+    .btn-csv svg{width:14px;height:14px}
+    .efilter{display:none;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--border);border-top:none;border-bottom:none;padding:0 20px 12px}
+    .efilter .fchip{font-size:12px;font-weight:600;padding:5px 12px;border-radius:100px;border:1.5px solid var(--border);background:var(--surface);color:var(--txt2);cursor:pointer;transition:all .12s}
+    .efilter .fchip.on{background:var(--navy);border-color:var(--navy);color:#fff}
+    .efilter .rcount{margin-left:auto;font-size:12.5px;color:var(--txt3)}
+    .efilter .rcount em{font-style:normal;color:var(--accent);font-weight:600}
+
+    /* Table */
+    .results{background:var(--surface);border:1px solid var(--border);border-radius:0 0 var(--r-lg) var(--r-lg);box-shadow:var(--shadow-s);overflow:hidden;display:none}
+    .tbl-wrap{overflow-x:auto}
+    table{width:100%;border-collapse:collapse}
+    th{font-size:11.5px;font-weight:600;color:var(--txt2);padding:12px 15px;text-align:left;border-bottom:1px solid var(--border-light);white-space:nowrap;position:sticky;top:0;background:var(--surface);cursor:pointer;user-select:none}
+    th:hover{color:var(--navy)}
+    th .arw{color:var(--accent);font-size:10px;margin-left:3px}
+    th.num,td.num{text-align:right}
+    td{font-size:13px;padding:11px 15px;border-bottom:1px solid var(--border-light);vertical-align:middle}
+    tr.row:hover td{background:var(--bg-warm)}
+    .mono{font-family:'JetBrains Mono',monospace;font-size:12px;letter-spacing:-.01em}
+    .qty{font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:600;color:var(--navy)}
+    .qty.dim{color:var(--txt3);font-weight:500}
+    .avail{font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:600}
+    .avail.pos{color:var(--teal-txt)}
+    .avail.zero{color:var(--txt3);font-weight:500}
+    .avail.neg{color:var(--red)}
+    .badge{display:inline-block;font-size:11.5px;font-weight:500;padding:2px 9px;background:var(--tag-bg);color:var(--tag-txt);border-radius:100px;white-space:nowrap}
+    .locbtn{font-family:inherit;font-size:11.5px;font-weight:500;padding:2px 9px;background:var(--tag-bg);color:var(--tag-txt);border:none;border-radius:100px;cursor:pointer}
+    .date{font-family:'JetBrains Mono',monospace;font-size:11.5px;color:var(--txt2)}
+    .estat{display:inline-block;font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:100px;margin-left:6px}
+    .estat.exp{background:var(--red-soft);color:var(--red)}
+    .estat.soon{background:var(--amber-soft);color:var(--amber)}
+    .lowpill{display:inline-block;font-size:10px;font-weight:600;padding:1px 6px;border-radius:100px;background:var(--amber-soft);color:var(--amber);margin-left:6px}
+    tr.row.is-expired td{background:linear-gradient(90deg,var(--red-soft),transparent 40%)}
+    .batchbtn{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--txt);background:none;border:none;cursor:pointer;padding:0;display:inline-flex;align-items:center;gap:5px}
+    .batchbtn .more{font-size:10.5px;color:var(--accent);font-weight:600}
+    tr.detail td{background:var(--bg-warm);padding:0}
+    .detail-inner{padding:10px 15px 12px 15px;display:flex;flex-wrap:wrap;gap:8px}
+    .bpill{font-family:'JetBrains Mono',monospace;font-size:11.5px;background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:4px 9px;display:flex;gap:8px;align-items:center}
+    .bpill .bd{color:var(--txt3)}
+    .bpill .sn{color:var(--tag-txt)}
+
+    .empty{display:none;text-align:center;padding:44px 24px}
+    .empty-ring{width:46px;height:46px;background:var(--bg-warm);border-radius:50%;display:grid;place-items:center;margin:0 auto 14px}
+    .empty-ring svg{width:22px;height:22px;color:var(--txt3)}
+    .empty h3{font-size:14.5px;font-weight:600;margin-bottom:4px}
+    .empty p{font-size:12.5px;color:var(--txt3)}
+    @media(max-width:1000px){.fields{grid-template-columns:1fr 1fr}}
+    @media(max-width:820px){
+      .topbar{padding:0 14px}.main{padding:14px}.card{padding:18px}
+      .fields{grid-template-columns:1fr}.summary{grid-template-columns:repeat(2,1fr)}
+      th,td{padding:9px 11px}
     }
-    if ((code === 439 || code === 429) && attempt < MAX_RETRIES) {
-      // 40 req / 40s sliding window — back off and let it drain.
-      Utilities.sleep([1500, 3500, 7000, 12000][attempt] || 12000);
-      attempt++;
-      continue;
+  </style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-icon"><svg viewBox="0 0 24 24"><path d="M20 8h-3V4H3c-1.1 0-2 .9-2 2v11h2c0 1.66 1.34 3 3 3s3-1.34 3-3h6c0 1.66 1.34 3 3 3s3-1.34 3-3h2v-5l-3-4zM6 18.5c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm13.5-9l1.96 2.5H17V9.5h2.5zm-1.5 9c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5z"/></svg></div>
+  <h1>Stock Checker</h1><span class="pill">Moneo</span>
+</header>
+
+<div class="main">
+  <div class="card">
+    <div class="card-head"><h2>Search inventory</h2><span class="sub">Fill at least one field</span></div>
+    <div class="fields">
+      <div class="fld"><label class="fld-label">Item code</label><input class="fld-input" id="fItemCode" placeholder="e.g. 624A19525-001"></div>
+      <div class="fld"><label class="fld-label">Item name</label><input class="fld-input" id="fItemName" placeholder="e.g. Ultem, Paint"></div>
+      <div class="fld"><label class="fld-label">Batch nr</label><input class="fld-input" id="fBatchNr" placeholder="e.g. B2025-001"></div>
+      <div class="fld"><label class="fld-label">Serial nr</label><input class="fld-input" id="fSerialNr" placeholder="e.g. 594578203"></div>
+    </div>
+    <div class="loc-panel">
+      <div class="loc-top"><span class="fld-label">Locations</span><button class="loc-toggle" id="btnToggle" onclick="toggleAll()">Select all</button></div>
+      <div class="loc-grid" id="locGrid"><span class="loc-msg">Loading locations…</span></div>
+    </div>
+    <div class="actions">
+      <button class="btn btn-primary" id="btnSearch" onclick="doSearch()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>Search stock</button>
+      <button class="btn btn-ghost" onclick="clearForm()">Clear all</button>
+    </div>
+  </div>
+
+  <div class="msg" id="msg"></div>
+  <div class="msg warn" id="warnBox"></div>
+  <div class="loader" id="loader"><div class="spin"></div><span>Searching inventory…</span></div>
+
+  <div class="summary" id="summary"></div>
+
+  <div class="controls" id="controls">
+    <span class="ctl-label">View</span>
+    <div class="seg" id="segView">
+      <button data-v="onhand" class="on" onclick="setView('onhand')">On hand</button>
+      <button data-v="available" onclick="setView('available')">Available</button>
+      <button data-v="expiring" onclick="setView('expiring')">Expiring</button>
+    </div>
+    <span class="ctl-label">Group</span>
+    <div class="seg" id="segGroup">
+      <button data-g="flat" class="on" onclick="setGroup('flat')">Flat</button>
+      <button data-g="roll" onclick="setGroup('roll')">By item</button>
+    </div>
+    <input class="qfilter" id="qfilter" placeholder="Filter results…" oninput="render()">
+    <button class="btn-csv" onclick="exportCSV()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Export CSV</button>
+  </div>
+  <div class="efilter" id="efilter">
+    <button class="fchip on" data-e="all" onclick="setExpiry('all')">All</button>
+    <button class="fchip" data-e="soon" onclick="setExpiry('soon')">Expiring ≤30d</button>
+    <button class="fchip" data-e="expired" onclick="setExpiry('expired')">Expired</button>
+    <span class="rcount" id="rCount"></span>
+  </div>
+
+  <div class="results" id="results">
+    <div class="tbl-wrap"><table><thead id="rHead"></thead><tbody id="rBody"></tbody></table></div>
+  </div>
+
+  <div class="empty" id="empty">
+    <div class="empty-ring"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg></div>
+    <h3>No stock found</h3><p>Nothing matched in the selected locations. Try a broader code or different locations.</p>
+  </div>
+</div>
+
+<script>
+var API_URL='https://script.google.com/macros/s/AKfycbzLpoK6SNLJnIbnNQRHtbsbnCxrfk9STTO1XesLduqp4pd9xHwOVN7NQU_8WhRDbxtJBQ/exec';
+var NCOLS=10;
+var allOn=false,cbId=0;
+var rawRows=[];                 // rows from server (per location)
+var view={mode:'onhand',group:'flat',expiry:'all',sort:{key:'onhand',dir:'desc'}};
+var expanded={};                // rowKey -> bool
+
+function $(id){return document.getElementById(id)}
+function esc(s){if(s==null)return'';var d=document.createElement('div');d.textContent=String(s);return d.innerHTML}
+function fmtDate(d){if(!d)return'';var dt=new Date(d);return isNaN(dt)?esc(d):dt.toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'})}
+function fmtQty(n){if(n==null)return'—';var v=Math.round(n*100)/100;return String(v)}
+function daysUntil(d){if(!d)return null;var dt=new Date(d);if(isNaN(dt))return null;return Math.floor((dt-new Date())/86400000)}
+
+/* ---------- JSONP transport (bypasses CORS) ---------- */
+function apiCall(params){
+  return new Promise(function(resolve,reject){
+    var name='__cb'+(cbId++);
+    var timeout=setTimeout(function(){delete window[name];var s=$(name);if(s)s.remove();reject(new Error('Request timed out. MONEO may be busy — try again.'));},120000);
+    window[name]=function(data){clearTimeout(timeout);delete window[name];var s=$(name);if(s)s.remove();resolve(data);};
+    params.callback=name;
+    var qs=Object.keys(params).map(function(k){return encodeURIComponent(k)+'='+encodeURIComponent(params[k])}).join('&');
+    var s=document.createElement('script');s.id=name;s.src=API_URL+'?'+qs;
+    s.onerror=function(){clearTimeout(timeout);delete window[name];s.remove();reject(new Error('Network error reaching the backend.'));};
+    document.body.appendChild(s);
+  });
+}
+
+window.addEventListener('DOMContentLoaded',function(){
+  loadLocations();
+  ['fItemCode','fItemName','fBatchNr','fSerialNr'].forEach(function(id){$(id).addEventListener('keydown',function(e){if(e.key==='Enter')doSearch()})});
+});
+
+/* ---------- Locations ---------- */
+function loadLocations(){
+  apiCall({action:'getLocations'}).then(function(res){
+    if(!res.success)throw new Error(res.error);
+    renderChips(res.data);
+  }).catch(function(e){$('locGrid').innerHTML='<span class="loc-msg" style="color:var(--red)">Couldn\'t load locations: '+esc(e.message)+'</span>';});
+}
+function renderChips(locs){
+  var g=$('locGrid');g.innerHTML='';
+  if(!locs||!locs.length){g.innerHTML='<span class="loc-msg">No locations returned.</span>';return}
+  locs.forEach(function(loc){
+    var c=document.createElement('div');c.className='chip';
+    c.innerHTML='<input type="checkbox" value="'+esc(loc.code)+'"><span class="dot"></span><span>'+esc(loc.name)+'</span>';
+    c.addEventListener('click',function(){var cb=c.querySelector('input');cb.checked=!cb.checked;c.classList.toggle('on',cb.checked);syncToggle()});
+    g.appendChild(c);
+  });
+}
+function toggleAll(){allOn=!allOn;document.querySelectorAll('.chip').forEach(function(ch){ch.querySelector('input').checked=allOn;ch.classList.toggle('on',allOn)});syncToggle()}
+function syncToggle(){var t=document.querySelectorAll('.chip input').length,c=document.querySelectorAll('.chip input:checked').length;allOn=t>0&&c===t;$('btnToggle').textContent=allOn?'Deselect all':'Select all'}
+function selectedLocs(){return Array.prototype.map.call(document.querySelectorAll('.chip input:checked'),function(cb){return cb.value})}
+
+/* ---------- Search ---------- */
+function doSearch(){
+  var code=$('fItemCode').value.trim(),name=$('fItemName').value.trim(),batch=$('fBatchNr').value.trim(),serial=$('fSerialNr').value.trim(),locs=selectedLocs();
+  if(!code&&!name&&!batch&&!serial){showMsg('Fill at least one search field.','err');return}
+  if(locs.length===0){showMsg('Select at least one location.','err');return}
+  hideMsg();hideWarn();hideResults();hideEmpty();$('loader').style.display='flex';$('btnSearch').disabled=true;
+  apiCall({action:'searchStock',itemCode:code,itemName:name,batchNr:batch,serialNr:serial,locations:locs.join(',')}).then(function(res){
+    $('loader').style.display='none';$('btnSearch').disabled=false;
+    if(!res.success){showMsg(res.error,'err');return}
+    if(res.warnings&&res.warnings.length)showWarn(res.warnings);
+    rawRows=res.data||[];expanded={};
+    if(rawRows.length===0){showEmpty();return}
+    setView(view.mode,true);
+    $('controls').style.display='flex';$('efilter').style.display='flex';$('summary').style.display='grid';
+    render();
+  }).catch(function(e){$('loader').style.display='none';$('btnSearch').disabled=false;showMsg(e.message,'err')});
+}
+
+/* ---------- View state ---------- */
+function setView(m,silent){
+  view.mode=m;
+  document.querySelectorAll('#segView button').forEach(function(b){b.classList.toggle('on',b.dataset.v===m)});
+  if(m==='onhand')view.sort={key:'onhand',dir:'desc'};
+  else if(m==='available')view.sort={key:'available',dir:'asc'};
+  else view.sort={key:'bestbefore',dir:'asc'};
+  if(!silent)render();
+}
+function setGroup(g){view.group=g;document.querySelectorAll('#segGroup button').forEach(function(b){b.classList.toggle('on',b.dataset.g===g)});expanded={};render()}
+function setExpiry(e){view.expiry=e;document.querySelectorAll('#efilter .fchip').forEach(function(b){b.classList.toggle('on',b.dataset.e===e)});render()}
+function sortBy(key){if(view.sort.key===key)view.sort.dir=view.sort.dir==='asc'?'desc':'asc';else view.sort={key:key,dir:(key==='itemcode'||key==='itemname'||key==='group'||key==='location'||key==='serialnr'||key==='batchnr')?'asc':'desc'};render()}
+
+/* ---------- Derive (group → expiry filter → text filter → sort) ---------- */
+function derive(){
+  var rows;
+  if(view.group==='roll'){
+    var byItem={};
+    rawRows.forEach(function(r){
+      var k=r.itemcode;
+      if(!byItem[k])byItem[k]={itemcode:r.itemcode,itemname:r.itemname,unit:r.unit,group:r.group,onhand:0,available:r.available,ordered:r.ordered,minlevel:r.minlevel,bestbefore:'',_locs:[],batches:[],serials:[],serialnr:''};
+      var b=byItem[k];b.onhand+=r.onhand||0;
+      b._locs.push({location:r.location,onhand:r.onhand});
+      if(r.bestbefore&&(!b.bestbefore||new Date(r.bestbefore)<new Date(b.bestbefore)))b.bestbefore=r.bestbefore;
+      (r.batches||[]).forEach(function(x){b.batches.push(x)});
+      (r.serials||[]).forEach(function(s){if(b.serials.indexOf(s)===-1)b.serials.push(s)});
+      if(!b.serialnr&&b.serials.length)b.serialnr=b.serials[0];
+    });
+    rows=Object.keys(byItem).map(function(k){return byItem[k]});
+  }else{
+    rows=rawRows.slice();
+  }
+  // expiry filter
+  if(view.expiry!=='all'){
+    rows=rows.filter(function(r){var d=daysUntil(r.bestbefore);if(d==null)return false;return view.expiry==='expired'?d<0:(d>=0&&d<=30)});
+  }
+  // text filter
+  var q=$('qfilter').value.trim().toLowerCase();
+  if(q){rows=rows.filter(function(r){
+    var batchNrs=(r.batches||[]).map(function(b){return b.batchnr}).join(' ');
+    return [r.itemcode,r.itemname,r.group,r.location,r.batchnr,batchNrs,(r.serials||[]).join(' ')].join(' ').toLowerCase().indexOf(q)>-1})}
+  // sort
+  var k=view.sort.key,dir=view.sort.dir==='asc'?1:-1;
+  rows.sort(function(a,b){
+    var av=a[k],bv=b[k];
+    if(k==='bestbefore'){var ad=av?new Date(av).getTime():Infinity,bd=bv?new Date(bv).getTime():Infinity;return(ad-bd)*dir}
+    if(k==='onhand'||k==='available'||k==='ordered'||k==='minlevel'){return((av||0)-(bv||0))*dir}
+    return String(av||'').localeCompare(String(bv||''))*dir;
+  });
+  return rows;
+}
+
+/* ---------- Render ---------- */
+function render(){
+  var rows=derive();
+  renderSummary(rows);
+  renderHead();
+  renderBody(rows);
+  $('rCount').innerHTML='<em>'+rows.length+'</em> '+(view.group==='roll'?'item':'row')+(rows.length===1?'':'s');
+  $('results').style.display='block';
+}
+
+function renderSummary(rows){
+  var items={},total=0,soon=0,expired=0;
+  rows.forEach(function(r){items[r.itemcode]=1;total+=r.onhand||0;var d=daysUntil(r.bestbefore);if(d!=null){if(d<0)expired++;else if(d<=30)soon++}});
+  var s=$('summary');
+  s.innerHTML=
+    tile('Items',Object.keys(items).length,'')+
+    tile('On hand',fmtQty(total),'total','')+
+    tile('Expiring ≤30d',soon,'',soon>0?'amber':'')+
+    tile('Expired',expired,'',expired>0?'red':'');
+}
+function tile(k,v,unit,cls){return '<div class="tile'+(cls?' tile-'+cls:'')+'"><div class="k">'+esc(k)+'</div><div class="v">'+esc(v)+(unit?' <small>'+esc(unit)+'</small>':'')+'</div></div>'}
+
+function arw(key){if(view.sort.key!==key)return'';return '<span class="arw">'+(view.sort.dir==='asc'?'▲':'▼')+'</span>'}
+function renderHead(){
+  var loc=view.group==='roll'?'Locations':'Location';
+  var cols=[
+    ['itemcode','Item code',''],['itemname','Item name',''],
+    ['onhand','On hand','num'],['available','Available','num'],
+    ['unit','Unit',''],['group','Group',''],
+    ['location',loc,''],['bestbefore','Best before',''],['batchnr','Batch',''],['serialnr','Serial','']
+  ];
+  $('rHead').innerHTML='<tr>'+cols.map(function(c){return '<th class="'+c[2]+'" onclick="sortBy(\''+c[0]+'\')">'+esc(c[1])+arw(c[0])+'</th>'}).join('')+'</tr>';
+}
+
+function renderBody(rows){
+  var tb=$('rBody');tb.innerHTML='';
+  if(rows.length===0){tb.innerHTML='<tr><td colspan="'+NCOLS+'" style="text-align:center;color:var(--txt3);padding:30px">No rows match the current filter.</td></tr>';return}
+  rows.forEach(function(r,i){
+    var key=(r.itemcode||'')+'|'+(r.location||i);
+    var d=daysUntil(r.bestbefore);
+    var estat='';if(d!=null){if(d<0)estat='<span class="estat exp">Expired</span>';else if(d<=30)estat='<span class="estat soon">'+d+'d</span>'}
+    var low=(r.minlevel>0&&(r.onhand||0)<r.minlevel)?'<span class="lowpill">low</span>':'';
+    var availCls=r.available==null?'zero':(r.available>0?'pos':(r.available<0?'neg':'zero'));
+    var availTxt=r.available==null?'—':fmtQty(r.available);
+    var locCell=view.group==='roll'
+      ? '<button class="locbtn" onclick="toggle(\''+esc(key)+'\')">'+r._locs.length+' location'+(r._locs.length===1?'':'s')+'</button>'
+      : '<span class="badge">'+esc(r.location)+'</span>';
+    var nBatch=(r.batches||[]).length;
+    var batchCell=nBatch>0
+      ? '<button class="batchbtn" onclick="toggle(\''+esc(key)+'\')">'+esc(r.batches[0].batchnr||r.batchnr||'—')+(nBatch>1?' <span class="more">+'+(nBatch-1)+'</span>':'')+'</button>'
+      : esc(r.batchnr||'');
+    var serials=r.serials||[];
+    var serialCell=serials.length>0
+      ? '<button class="batchbtn" onclick="toggle(\''+esc(key)+'\')">'+esc(serials[0])+(serials.length>1?' <span class="more">+'+(serials.length-1)+'</span>':'')+'</button>'
+      : '';
+
+    var tr=document.createElement('tr');tr.className='row'+(d!=null&&d<0?' is-expired':'');
+    tr.innerHTML=
+      '<td class="mono">'+esc(r.itemcode)+'</td>'+
+      '<td>'+esc(r.itemname)+'</td>'+
+      '<td class="num"><span class="qty'+(view.mode==='available'?' dim':'')+'">'+fmtQty(r.onhand)+'</span>'+low+'</td>'+
+      '<td class="num"><span class="avail '+availCls+'">'+availTxt+'</span></td>'+
+      '<td>'+esc(r.unit)+'</td>'+
+      '<td>'+esc(r.group)+'</td>'+
+      '<td>'+locCell+'</td>'+
+      '<td class="date">'+fmtDate(r.bestbefore)+estat+'</td>'+
+      '<td>'+batchCell+'</td>'+
+      '<td class="mono">'+serialCell+'</td>';
+    tb.appendChild(tr);
+
+    if(expanded[key]){
+      var det=document.createElement('tr');det.className='detail';
+      var inner='';
+      if(view.group==='roll'){
+        inner+=r._locs.map(function(l){return '<div class="bpill">'+esc(l.location)+' <span class="bd">'+fmtQty(l.onhand)+'</span></div>'}).join('');
+      }
+      var seen={};
+      (r.batches||[]).forEach(function(b){
+        var kk=(b.batchnr||'')+'|'+(b.validuntil||'')+'|'+(b.serial||'');if(seen[kk])return;seen[kk]=1;
+        inner+='<div class="bpill">'+esc(b.batchnr||'—')+
+          (b.serial?' <span class="sn">SN '+esc(b.serial)+'</span>':'')+
+          (b.validuntil?' <span class="bd">'+fmtDate(b.validuntil)+'</span>':'')+'</div>';
+      });
+      if(!inner)inner='<span style="color:var(--txt3);font-size:12px">No batch detail.</span>';
+      det.innerHTML='<td colspan="'+NCOLS+'"><div class="detail-inner">'+inner+'</div></td>';
+      tb.appendChild(det);
     }
-    if (code === 439 || code === 429) throw new Error('RATE_LIMIT');
-    throw new Error('HTTP ' + code + ' from ' + path);
-  }
+  });
 }
+function toggle(key){expanded[key]=!expanded[key];render()}
 
-function moneoMethod(method, params) {
-  return moneoFetch('/method/' + method, {params: params, request: {compuid: MONEO_APP_COMPUID}});
-}
-
-/**
- * Read an entire table via cursor pagination on a sort key.
- * Removes the old 500-row ceiling. cursorField must be sortable & unique-ish.
- */
-function readTablePaged(table, fieldlist, cursorField) {
-  var all = [];
-  var lastCursor = null;
-  var guard = 0; // hard stop against runaway loops / execution limit
-  while (guard < 60) {
-    guard++;
-    var filter = {};
-    if (lastCursor !== null) filter[cursorField + '__gt'] = lastCursor;
-    var payload = {
-      filter: filter,
-      fieldlist: fieldlist,
-      keyname: cursorField,
-      sort_direction: 'up',
-      row_count: String(PAGE_SIZE),
-      request: {compuid: MONEO_APP_COMPUID}
-    };
-    var data = moneoFetch('/' + table, payload);
-    var recs = (data.result && data.result.records) ? data.result.records : [];
-    if (recs.length === 0) break;
-    all = all.concat(recs);
-    if (recs.length < PAGE_SIZE) break;
-    lastCursor = recs[recs.length - 1][cursorField];
-    if (lastCursor === undefined || lastCursor === null) break; // can't page further safely
-  }
-  return all;
-}
-
-// ---------- CACHE (chunked; CacheService caps values at 100KB) ----------
-function cachePutLarge(key, obj, ttl) {
-  try {
-    var str = JSON.stringify(obj);
-    var chunkSize = 90000;
-    var n = Math.ceil(str.length / chunkSize) || 1;
-    var cache = CacheService.getScriptCache();
-    var map = {};
-    for (var i = 0; i < n; i++) map[key + '_' + i] = str.substr(i * chunkSize, chunkSize);
-    map[key + '_meta'] = String(n);
-    cache.putAll(map, ttl);
-  } catch (e) { /* cache is best-effort */ }
-}
-
-function cacheGetLarge(key) {
-  try {
-    var cache = CacheService.getScriptCache();
-    var meta = cache.get(key + '_meta');
-    if (!meta) return null;
-    var n = parseInt(meta, 10);
-    var keys = [];
-    for (var i = 0; i < n; i++) keys.push(key + '_' + i);
-    var got = cache.getAll(keys);
-    var str = '';
-    for (var j = 0; j < n; j++) {
-      var part = got[key + '_' + j];
-      if (part == null) return null; // a chunk expired — treat as miss
-      str += part;
-    }
-    return JSON.parse(str);
-  } catch (e) { return null; }
-}
-
-// ---------- CATALOGUES ----------
-function getAllLocations() {
-  var cached = cacheGetLarge('locations_v2');
-  if (cached) return cached;
-  var payload = {
-    filter: {closedflag__ne: 1},
-    fieldlist: ['code', 'name'],
-    row_count: '200',
-    request: {compuid: MONEO_APP_COMPUID}
-  };
-  var data = moneoFetch('/stock.locations', payload);
-  var recs = (data.result && data.result.records) ? data.result.records : [];
-  cachePutLarge('locations_v2', recs, LOC_CACHE_TTL);
-  return recs;
-}
-
-function getItemCatalog() {
-  var cached = cacheGetLarge('items_v2');
-  if (cached) return cached;
-  var recs = readTablePaged('items.items', ['code', 'name', 'unittext', 'itemgroup'], 'code');
-  cachePutLarge('items_v2', recs, ITEM_CACHE_TTL);
-  return recs;
-}
-
-// v3 key: v2 cache entries were stored without the serial field.
-function getBatchCatalog() {
-  var cached = cacheGetLarge('batches_v3');
-  if (cached) return cached;
-  var recs = readTablePaged('stock.batchinfo', BATCH_FIELDS, 'batchnr');
-  cachePutLarge('batches_v3', recs, BATCH_CACHE_TTL);
-  return recs;
-}
-
-// ---------- BATCHED STOCK / AVAILABILITY ----------
-/**
- * Normalises the quantity payload. This instance returns getStockQuantForItemList
- * FLAT (result: ["88.00", ...]) where the docs show it nested (result: [["88.00", ...]]).
- * Reading result[0] on the flat shape yields a STRING, and result[0][i] then indexes
- * characters ("88.00"[0] === "8") — the cause of the 88 -> 8 truncation. Handle both.
- */
-function parseQuantList(data) {
-  if (!data || data.result == null) return [];
-  var r = data.result;
-  if (Array.isArray(r) && r.length && Array.isArray(r[0])) return r[0]; // nested [[...]]
-  if (Array.isArray(r)) return r;                                       // flat  [...]
-  return [];
-}
-
-/**
- * On-hand qty for a list of item codes at ONE location.
- * Returns { itemcode: qty }. One MONEO call for all codes.
- */
-function getStockForItems(itemCodes, locationCode) {
-  var data = moneoMethod('stock.getStockQuantForItemList', [itemCodes, locationCode]);
-  var vals = parseQuantList(data);
-  var out = {};
-  for (var i = 0; i < itemCodes.length; i++) out[itemCodes[i]] = parseFloat(vals[i]) || 0;
-  return out;
-}
-
-/**
- * The deficiency method's response shape varies by MONEO instance. Accept:
- *   A (documented): result = [ [ {itemcode..}, .. ] ]
- *   B (flat):       result = [ {itemcode..}, .. ]
- *   C (nested):     result = { records: [ {itemcode..}, .. ] } or result[0].records
- * Anything else (status/error object) yields no rows.
- */
-function parseDeficiencyRows(data) {
-  if (!data || data.result == null) return [];
-  var r = data.result;
-  if (Array.isArray(r)) {
-    if (r.length === 0) return [];
-    if (Array.isArray(r[0])) return r[0];                                   // shape A
-    if (r[0] && typeof r[0] === 'object' && r[0].records) return r[0].records; // nested-in-array
-    if (r[0] && typeof r[0] === 'object' && ('itemcode' in r[0])) return r;  // shape B
-    return [];
-  }
-  if (r && typeof r === 'object' && r.records) return r.records;            // shape C
-  return [];
-}
-
-/**
- * Company-wide availability for a list of codes via deficiency report.
- * Returns { itemcode: {onhand, ordered, available, minlevel, unit, name} }.
- * One MONEO call. Availability here is company-level, not per-location.
- */
-function getDeficiency(itemCodes) {
-  var opts = {
-    ItemGroup:'', ItemClass:'', BalanceLocation:'', Location:'', OnDate:'', Supplier:'',
-    IncludeInStock: 1, // all items with history
-    IncludeNotAcceptedInvoices: 0, IncludeOpenPOSInvoices: 0, IncludeNotAcceptedStockMoves: 0,
-    IncludeNotAcceptedProd: 0, IncludeNotAcceptedWorkTables: 0, IncludeNotAcceptedWriteoffs: 0,
-    IncludeNotAcceptedSord: '1', IgnoreMinLevels: 0
-  };
-  var data = moneoMethod('stock.getItemDeficiencyInfo', [itemCodes, opts]);
-  var rows = parseDeficiencyRows(data);
-  var out = {};
+/* ---------- CSV ---------- */
+function exportCSV(){
+  var rows=derive();
+  if(!rows.length){showMsg('Nothing to export.','err');return}
+  var head=['Item code','Item name','On hand','Available','Ordered','Min level','Unit','Group','Location(s)','Best before','Batch','Serial(s)'];
+  var lines=[head.join(',')];
   rows.forEach(function(r){
-    out[r.itemcode] = {
-      onhand:    parseFloat(r.stockqty) || 0,
-      ordered:   parseFloat(r.ordqty)   || 0,
-      available: parseFloat(r.availqty) || 0,
-      minlevel:  parseFloat(r.minqty)   || 0,
-      unit:      r.unit || '',
-      name:      r.itemname || ''
-    };
+    var loc=view.group==='roll'?r._locs.map(function(l){return l.location}).join(' / '):r.location;
+    var cells=[r.itemcode,r.itemname,fmtQty(r.onhand),r.available==null?'':fmtQty(r.available),r.ordered==null?'':fmtQty(r.ordered),r.minlevel==null?'':fmtQty(r.minlevel),r.unit,r.group,loc,r.bestbefore||'',r.batchnr||((r.batches&&r.batches[0])?r.batches[0].batchnr:''),(r.serials||[]).join(' / ')];
+    lines.push(cells.map(csvCell).join(','));
   });
-  return out;
+  var blob=new Blob([lines.join('\r\n')],{type:'text/csv;charset=utf-8;'});
+  var url=URL.createObjectURL(blob),a=document.createElement('a');
+  a.href=url;a.download='stock-'+new Date().toISOString().slice(0,10)+'.csv';document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
 }
-
-/**
- * Batch records for a set of item codes. Tries a single IN-list read (__set);
- * falls back to the cached full catalogue filtered locally if __set is unsupported.
- * Returns array of batch records (incl. serial number).
- */
-function getBatchesForItems(itemCodes, warnings) {
-  try {
-    var payload = {
-      filter: {itemcode__set: itemCodes},
-      fieldlist: BATCH_FIELDS,
-      row_count: '1000',
-      request: {compuid: MONEO_APP_COMPUID}
-    };
-    var data = moneoFetch('/stock.batchinfo', payload);
-    var recs = (data.result && data.result.records) ? data.result.records : [];
-    // Guard: if __set was ignored server-side it may return unrelated rows.
-    // Keep only rows whose itemcode is in our set.
-    var set = {}; itemCodes.forEach(function(c){ set[c] = true; });
-    var filtered = recs.filter(function(b){ return set[b.itemcode]; });
-    if (filtered.length > 0 || recs.length === 0) return filtered;
-    // recs came back but none matched our items -> operator likely ignored. Fall back.
-    throw new Error('SET_IGNORED');
-  } catch (e) {
-    warnings.push('Expiry/serial data via fallback (batch filter unsupported).');
-    var set2 = {}; itemCodes.forEach(function(c){ set2[c] = true; });
-    return getBatchCatalog().filter(function(b){ return set2[b.itemcode]; });
-  }
-}
-
-// ---------- SEARCH ----------
-function searchStock(itemCode, itemName, selectedLocations, batchNr, serialNr) {
-  itemCode = (itemCode || '').trim();
-  itemName = (itemName || '').trim();
-  batchNr  = (batchNr  || '').trim();
-  serialNr = (serialNr || '').trim();
-
-  if (!itemCode && !itemName && !batchNr && !serialNr)
-    return {success:false, error:'Fill at least one search field.'};
-  if (!selectedLocations || selectedLocations.length === 0)
-    return {success:false, error:'Select at least one location.'};
-
-  var warnings = [];
-
-  // 1) Resolve the set of matched items (catalogue-based, no 500 cap).
-  var catalog;
-  try { catalog = getItemCatalog(); }
-  catch (e) { return {success:false, error: transportMsg(e)}; }
-
-  var metaByCode = {};
-  catalog.forEach(function(it){ metaByCode[it.code] = it; });
-
-  var matched;      // array of catalogue items
-  var batchFilter  = batchNr  ? batchNr.toUpperCase()  : null;
-  var serialFilter = serialNr ? serialNr.toUpperCase() : null;
-
-  if (batchFilter || serialFilter) {
-    var batchCat;
-    try { batchCat = getBatchCatalog(); }
-    catch (e) { return {success:false, error: transportMsg(e)}; }
-    var hitCodes = {};
-    batchCat.forEach(function(b){
-      if (b.itemcode && batchMatches(b, batchFilter, serialFilter)) hitCodes[b.itemcode] = true;
-    });
-    matched = Object.keys(hitCodes)
-      .map(function(c){ return metaByCode[c]; })
-      .filter(function(x){ return !!x; });
-    // Optional narrowing by code/name typed alongside the batch/serial.
-    if (itemCode) matched = matched.filter(function(it){
-      return (it.code || '').toUpperCase().indexOf(itemCode.toUpperCase()) > -1; });
-    if (itemName) matched = matched.filter(function(it){
-      return (it.name || '').toLowerCase().indexOf(itemName.toLowerCase()) > -1; });
-  } else {
-    matched = catalog;
-    if (itemCode) matched = matched.filter(function(it){
-      return (it.code || '').toUpperCase().indexOf(itemCode.toUpperCase()) > -1; });
-    if (itemName) matched = matched.filter(function(it){
-      return (it.name || '').toLowerCase().indexOf(itemName.toLowerCase()) > -1; });
-  }
-
-  matched = filterUnderscorePriority(matched);
-
-  if (matched.length === 0) return {success:true, data:[], warnings:warnings, meta:emptyMeta()};
-  if (matched.length > MATCH_CAP) {
-    warnings.push('Matched ' + matched.length + ' items; showing first ' + MATCH_CAP + '. Refine your search.');
-    matched = matched.slice(0, MATCH_CAP);
-  }
-
-  var codes = matched.map(function(it){ return it.code; });
-
-  // 2) Availability (one call, company-wide). Degrade gracefully if unavailable.
-  var deficiency = {};
-  try { deficiency = getDeficiency(codes); }
-  catch (e) {
-    if (isRateLimit(e)) return {success:false, error: transportMsg(e)};
-    warnings.push('Availability data unavailable; showing on-hand only.');
-  }
-
-  // 3) Expiry + serials (one batched call).
-  var batches;
-  try { batches = getBatchesForItems(codes, warnings); }
-  catch (e) {
-    if (isRateLimit(e)) return {success:false, error: transportMsg(e)};
-    batches = [];
-    warnings.push('Expiry and serial data unavailable.');
-  }
-  var batchesByItem = groupBatchesByItem(batches);
-
-  // 4) On-hand per location (one call per location) + assemble rows.
-  var locations = getAllLocations();
-  var locNameByCode = {};
-  locations.forEach(function(l){ locNameByCode[l.code] = l.name; });
-
-  var rows = [];
-  for (var li = 0; li < selectedLocations.length; li++) {
-    var locCode = selectedLocations[li];
-    var onhandMap;
-    try { onhandMap = getStockForItems(codes, locCode); }
-    catch (e) {
-      if (isRateLimit(e)) return {success:false, error: transportMsg(e)};
-      warnings.push('Stock lookup failed for ' + (locNameByCode[locCode] || locCode) + '.');
-      continue;
-    }
-    for (var mi = 0; mi < matched.length; mi++) {
-      var item = matched[mi];
-      var qty = onhandMap[item.code] || 0;
-      if (qty <= 0) continue;
-
-      var locBatches = pickBatchesForLocation(batchesByItem[item.code], locCode, batchFilter, serialFilter);
-      // A batch/serial search that has no matching batch in this location: skip the row.
-      if ((batchFilter || serialFilter) && locBatches.length === 0) continue;
-
-      var earliest = earliestExpiry(locBatches);
-      var serials = uniqueSerials(locBatches);
-      var def = deficiency[item.code] || {};
-
-      rows.push({
-        itemcode:    item.code,
-        itemname:    item.name || def.name || '',
-        unit:        item.unittext || def.unit || '',
-        group:       item.itemgroup || '',
-        location:    locNameByCode[locCode] || locCode,
-        locationCode: locCode,
-        onhand:      qty,
-        available:   (def.available !== undefined ? def.available : null),
-        ordered:     (def.ordered   !== undefined ? def.ordered   : null),
-        minlevel:    (def.minlevel  !== undefined ? def.minlevel  : null),
-        bestbefore:  earliest,
-        batchnr:     locBatches.length ? locBatches[0].batchnr : '',
-        serialnr:    serials.length ? serials[0] : '',
-        serials:     serials,
-        batches:     locBatches.map(function(b){
-                       return {batchnr:b.batchnr||'', validuntil:b.validuntil||'', serial:serialOf(b)};
-                     })
-      });
-    }
-  }
-
-  return {success:true, data:rows, warnings:warnings, meta:{matchedItems:matched.length, locations:selectedLocations.length}};
-}
-
-// ---------- HELPERS ----------
-function isRateLimit(e) { return e && e.message === 'RATE_LIMIT'; }
-function transportMsg(e) {
-  if (isRateLimit(e)) return 'MONEO is rate-limiting right now. Wait a few seconds and search again.';
-  return 'MONEO error: ' + (e && e.message ? e.message : 'unknown');
-}
-function emptyMeta() { return {matchedItems:0, locations:0}; }
-
-function serialOf(b) { return String((b && b[SERIAL_FIELD]) || '').trim(); }
-
-function batchMatches(b, batchFilter, serialFilter) {
-  if (batchFilter && (b.batchnr || '').toUpperCase().indexOf(batchFilter) === -1) return false;
-  if (serialFilter && serialOf(b).toUpperCase().indexOf(serialFilter) === -1) return false;
-  return true;
-}
-
-function uniqueSerials(locBatches) {
-  var seen = {}, out = [];
-  locBatches.forEach(function(b){
-    var s = serialOf(b);
-    if (s && !seen[s]) { seen[s] = true; out.push(s); }
-  });
-  return out;
-}
-
-function groupBatchesByItem(batches) {
-  var map = {};
-  batches.forEach(function(b){
-    if (!b.itemcode) return;
-    (map[b.itemcode] = map[b.itemcode] || []).push(b);
-  });
-  return map;
-}
-
-/**
- * Batches physically in a given location. A batch with an empty locations
- * array is treated as unlocated and included (better to show than to hide).
- * Optional batch/serial filters narrow to the searched substrings.
- */
-function pickBatchesForLocation(itemBatches, locationCode, batchFilter, serialFilter) {
-  if (!itemBatches) return [];
-  var here = itemBatches.filter(function(b){
-    var inLoc = (!b.locations || b.locations.length === 0) ? true
-              : (b.locations.indexOf(locationCode) > -1);
-    if (!inLoc) return false;
-    return batchMatches(b, batchFilter, serialFilter);
-  });
-  // Earliest expiry first, undated last.
-  here.sort(function(a, b){
-    if (!a.validuntil) return 1;
-    if (!b.validuntil) return -1;
-    return new Date(a.validuntil) - new Date(b.validuntil);
-  });
-  return here;
-}
-
-function earliestExpiry(locBatches) {
-  for (var i = 0; i < locBatches.length; i++) {
-    if (locBatches[i].validuntil) return locBatches[i].validuntil;
-  }
-  return '';
-}
-
-/**
- * AM Craft convention: an item code ending in "_" is the working/preferred
- * variant. When a base code and its "_" sibling both exist, keep the "_" one.
- */
-function filterUnderscorePriority(items) {
-  var grouped = {};
-  items.forEach(function(item){
-    var base = (item.code || '').replace(/_$/, '');
-    (grouped[base] = grouped[base] || []).push(item);
-  });
-  var out = [];
-  Object.keys(grouped).forEach(function(base){
-    var group = grouped[base];
-    if (group.length === 1) { out.push(group[0]); return; }
-    var underscored = group.filter(function(i){ return (i.code || '').slice(-1) === '_'; })[0];
-    out.push(underscored || group[0]);
-  });
-  return out;
-}
-
-
-// ============================================================
-// DIAGNOSTICS
-// ------------------------------------------------------------
-// Run runDiagnostics() from the Apps Script editor (Run button),
-// then open View > Logs (or Executions) to read the report.
-// Each check is isolated so one failure never hides the others.
-// Nothing here writes to MONEO — all reads only.
-// ============================================================
-
-function runDiagnostics() {
-  var log = [];
-  function line(s){ log.push(s); Logger.log(s); }
-
-  line('===== STOCK CHECKER DIAGNOSTICS =====');
-  line('Time: ' + new Date().toISOString());
-  line('Compuid: ' + MONEO_APP_COMPUID);
-  line('');
-
-  // --- 1. Connectivity + locations ---
-  var locCodes = [];
-  try {
-    var locs = getAllLocations();
-    line('[1] CONNECTIVITY / LOCATIONS .......... PASS');
-    line('    Locations returned: ' + locs.length);
-    line('    Sample: ' + locs.slice(0,5).map(function(l){return l.code+'='+l.name;}).join(', '));
-    locCodes = locs.map(function(l){ return l.code; });
-  } catch (e) {
-    line('[1] CONNECTIVITY / LOCATIONS .......... FAIL');
-    line('    ' + e.message);
-    line('    Cannot continue without connectivity. Stopping.');
-    return log.join('\n');
-  }
-  line('');
-
-  // --- 2. Item catalogue pagination (the old 500 cap) ---
-  var sampleCodes = [];
-  try {
-    var cat = getItemCatalog();
-    line('[2] ITEM CATALOGUE (pagination) ....... PASS');
-    line('    Total items fetched: ' + cat.length + (cat.length > 500 ? '  <-- confirms 500-cap is gone' : '  (<=500; verify this is really your whole catalogue)'));
-    sampleCodes = cat.slice(0, 5).map(function(i){ return i.code; });
-    line('    Sample codes: ' + sampleCodes.join(', '));
-  } catch (e) {
-    line('[2] ITEM CATALOGUE (pagination) ....... FAIL');
-    line('    ' + e.message);
-  }
-  line('');
-
-  // --- Find codes that actually carry stock, for meaningful [3]/[4] ---
-  var stockedCodes = [];
-  try {
-    var scanCodes = getItemCatalog().slice(0, 400).map(function(i){ return i.code; });
-    for (var si = 0; si < Math.min(locCodes.length, 5) && stockedCodes.length < 5; si++) {
-      var qmap = getStockForItems(scanCodes, locCodes[si]);
-      Object.keys(qmap).forEach(function(c){
-        if (qmap[c] > 0 && stockedCodes.indexOf(c) === -1) stockedCodes.push(c);
-      });
-    }
-    stockedCodes = stockedCodes.slice(0, 5);
-  } catch (e) { /* non-fatal */ }
-  var probeCodes = stockedCodes.length ? stockedCodes : sampleCodes;
-
-  // --- 3. Batched on-hand: stock.getStockQuantForItemList ---
-  try {
-    if (probeCodes.length && locCodes.length) {
-      var testLoc = locCodes[0];
-      var stock = getStockForItems(probeCodes, testLoc);
-      line('[3] getStockQuantForItemList .......... PASS');
-      line('    Location tested: ' + testLoc + (stockedCodes.length ? '   (codes with real stock)' : '   (sample codes only; may all be 0)'));
-      Object.keys(stock).forEach(function(c){ line('      ' + c + ' -> ' + stock[c]); });
-    } else {
-      line('[3] getStockQuantForItemList .......... SKIP (no sample codes/locations)');
-    }
-  } catch (e) {
-    line('[3] getStockQuantForItemList .......... ' + (isRateLimit(e) ? 'RATE_LIMIT (retry)' : 'FAIL'));
-    line('    ' + e.message);
-  }
-  line('');
-
-  // --- 4. stock.getItemDeficiencyInfo (availability) ---
-  try {
-    if (probeCodes.length) {
-      var def = getDeficiency(probeCodes);
-      var keys = Object.keys(def);
-      if (keys.length === 0) {
-        line('[4] getItemDeficiencyInfo ............. WARN');
-        line('    Method responded (HTTP 200) but no availability rows were parsed.');
-        line('    Either these codes have no history, or the response shape is still unrecognised.');
-        line('    Run testDeficiencyRaw() and paste the RAW line so the parser can be matched exactly.');
-      } else {
-        line('[4] getItemDeficiencyInfo ............. PASS  (availability IS available)');
-        keys.slice(0,5).forEach(function(c){
-          var d = def[c];
-          line('      ' + c + '  onhand=' + d.onhand + '  ordered=' + d.ordered + '  available=' + d.available + '  min=' + d.minlevel);
-        });
-      }
-    } else {
-      line('[4] getItemDeficiencyInfo ............. SKIP (no sample codes)');
-    }
-  } catch (e) {
-    line('[4] getItemDeficiencyInfo ............. ' + (isRateLimit(e) ? 'RATE_LIMIT (retry)' : 'FAIL'));
-    line('    ' + e.message);
-    line('    => Method probably not enabled for this API user. Availability column will show "—".');
-    line('    => Ask MONEO to enable stock.getItemDeficiencyInfo, or the tool runs on-hand only.');
-  }
-  line('');
-
-  // --- 5. itemcode__set (IN-list filter for batches) ---
-  try {
-    if (sampleCodes.length) {
-      var probe = sampleCodes.slice(0, 3);
-      var payload = {
-        filter: {itemcode__set: probe},
-        fieldlist: BATCH_FIELDS,
-        row_count: '1000',
-        request: {compuid: MONEO_APP_COMPUID}
-      };
-      var data = moneoFetch('/stock.batchinfo', payload);
-      var recs = (data.result && data.result.records) ? data.result.records : [];
-      var probeSet = {}; probe.forEach(function(c){ probeSet[c] = true; });
-      var inSet = recs.filter(function(r){ return probeSet[r.itemcode]; }).length;
-      var outSet = recs.length - inSet;
-
-      if (recs.length === 0) {
-        line('[5] itemcode__set (batch IN-list) ..... INCONCLUSIVE');
-        line('    Query succeeded but 0 batch rows for probe codes ' + probe.join(', ') + '.');
-        line('    Try codes that actually carry batches (ULTEM/support material).');
-      } else if (outSet === 0) {
-        line('[5] itemcode__set (batch IN-list) ..... PASS  (__set works)');
-        line('    ' + recs.length + ' rows, all within the requested code set. Batched expiry is efficient.');
-      } else {
-        line('[5] itemcode__set (batch IN-list) ..... WARN  (__set appears IGNORED)');
-        line('    Got ' + recs.length + ' rows but ' + outSet + ' are outside the probe set.');
-        line('    Server ignored the filter -> tool auto-falls back to full batch catalogue. Correct, just heavier.');
-      }
-    } else {
-      line('[5] itemcode__set (batch IN-list) ..... SKIP (no sample codes)');
-    }
-  } catch (e) {
-    line('[5] itemcode__set (batch IN-list) ..... ' + (isRateLimit(e) ? 'RATE_LIMIT (retry)' : 'UNSUPPORTED'));
-    line('    ' + e.message);
-    line('    => Operator rejected. Tool auto-falls back to the cached batch catalogue. Still correct.');
-  }
-  line('');
-
-  // --- 6. Availability scope note (company-wide vs per-location) ---
-  line('[6] AVAILABILITY SCOPE');
-  line('    getItemDeficiencyInfo is called with blank Location -> availability is COMPANY-WIDE per item.');
-  line('    On-hand (from getStockQuantForItemList) IS per-location. This is by design; UI labels reflect it.');
-  line('');
-
-  line('===== END. Read [4] and [5] closely — those are the two you wanted confirmed. =====');
-  return log.join('\n');
-}
-
-/**
- * Quick one-off: paste a real item code you care about and run this
- * to see exactly what each MONEO call returns for it (no caching path,
- * hits MONEO directly). Handy when a specific part looks wrong in the UI.
- */
-function testItem() {
-  var CODE = 'PUT-A-REAL-CODE-HERE';   // <-- edit me
-  var LOC  = '';                        // optional: a location code, or '' for first location
-
-  Logger.log('--- testItem: ' + CODE + ' ---');
-  try {
-    var locs = getAllLocations();
-    var loc = LOC || (locs[0] && locs[0].code);
-    Logger.log('Location: ' + loc);
-
-    var onhand = getStockForItems([CODE], loc);
-    Logger.log('On-hand @ ' + loc + ': ' + JSON.stringify(onhand));
-
-    try { Logger.log('Deficiency: ' + JSON.stringify(getDeficiency([CODE]))); }
-    catch (e) { Logger.log('Deficiency FAILED: ' + e.message); }
-
-    var w = [];
-    var batches = getBatchesForItems([CODE], w);
-    Logger.log('Batches (' + batches.length + '): ' + JSON.stringify(batches.slice(0,10)));
-    if (w.length) Logger.log('Warnings: ' + w.join(' | '));
-  } catch (e) {
-    Logger.log('ERROR: ' + e.message);
-  }
-}
-
-/**
- * Checks the serial field end to end for one item: what batchinfo returns
- * and what the search builds per location. Edit CODE, run, read the log.
- */
-function testSerials() {
-  var CODE = '355-03240';   // <-- edit me (an item that has a serial on its batch)
-
-  var w = [];
-  var batches = getBatchesForItems([CODE], w);
-  Logger.log('Batches for ' + CODE + ': ' + batches.length + (w.length ? '  warnings: ' + w.join(' | ') : ''));
-  batches.slice(0, 10).forEach(function(b){
-    Logger.log('  batch ' + b.batchnr + '  serial="' + serialOf(b) + '"  instock=' + b.instock + '  locations=' + JSON.stringify(b.locations));
-  });
-
-  var res = searchStock(CODE, '', getAllLocations().map(function(l){ return l.code; }), '', '');
-  (res.data || []).forEach(function(r){
-    Logger.log('  row @ ' + r.location + '  onhand=' + r.onhand + '  serials=' + JSON.stringify(r.serials));
-  });
-}
-
-
-/**
- * Dumps the RAW deficiency response for codes that actually have stock,
- * so the exact result shape is visible. Run this if check [4] isn't PASS,
- * then paste the "RAW result:" line back.
- */
-function testDeficiencyRaw() {
-  var cat = getItemCatalog();
-  var codes = cat.slice(0, 400).map(function(i){ return i.code; });
-  var locs = getAllLocations();
-
-  var stocked = [];
-  for (var i = 0; i < Math.min(locs.length, 5) && stocked.length < 5; i++) {
-    var q = getStockForItems(codes, locs[i].code);
-    Object.keys(q).forEach(function(c){ if (q[c] > 0 && stocked.indexOf(c) === -1) stocked.push(c); });
-  }
-  var probe = stocked.length ? stocked.slice(0, 3) : codes.slice(0, 3);
-  Logger.log('Probe codes: ' + JSON.stringify(probe) + (stocked.length ? ' (have stock)' : ' (fallback; may be empty)'));
-
-  var opts = {
-    ItemGroup:'', ItemClass:'', BalanceLocation:'', Location:'', OnDate:'', Supplier:'',
-    IncludeInStock: 1,
-    IncludeNotAcceptedInvoices: 0, IncludeOpenPOSInvoices: 0, IncludeNotAcceptedStockMoves: 0,
-    IncludeNotAcceptedProd: 0, IncludeNotAcceptedWorkTables: 0, IncludeNotAcceptedWriteoffs: 0,
-    IncludeNotAcceptedSord: '1', IgnoreMinLevels: 0
-  };
-  try {
-    var data = moneoMethod('stock.getItemDeficiencyInfo', [probe, opts]);
-    var raw = JSON.stringify(data.result);
-    Logger.log('RAW result: ' + (raw.length > 3000 ? raw.slice(0, 3000) + ' …[truncated]' : raw));
-    Logger.log('Parsed rows: ' + parseDeficiencyRows(data).length);
-  } catch (e) {
-    Logger.log('CALL FAILED: ' + e.message + '  (HTTP/transport error — this would be the "not enabled" case)');
-  }
-}
-
-
-/**
- * Traces ONE item across every location and reconciles the three numbers
- * (per-location on-hand vs company on-hand vs batch instock). Reveals whether
- * the batch's holding location is missing from the chip list or mis-coded.
- * Edit CODE, run, paste the log.
- */
-function testItemAllLocations() {
-  var CODE = '94180A353';   // <-- edit me
-
-  Logger.log('=== ' + CODE + ' across all locations ===');
-
-  var locs = getAllLocations();
-  var nameByCode = {}; locs.forEach(function(l){ nameByCode[l.code] = l.name; });
-  Logger.log('Chip locations (closedflag != 1): ' + locs.length);
-
-  var arr = [CODE], sum = 0, hits = [];
-  locs.forEach(function(l){
-    var q = 0;
-    try { q = getStockForItems(arr, l.code)[CODE] || 0; } catch (e) {}
-    if (q > 0) { hits.push(l.code + ' (' + l.name + ') = ' + q); sum += q; }
-  });
-  Logger.log('Per-location on-hand hits: ' + (hits.length ? hits.join('  |  ') : 'NONE'));
-  Logger.log('Sum of per-location on-hand: ' + sum + '   <-- tool total');
-
-  try {
-    var d = getDeficiency(arr)[CODE] || {};
-    Logger.log('Deficiency: company on-hand=' + d.onhand + '  available=' + d.available + '  ordered=' + d.ordered + '   <-- MONEO total');
-  } catch (e) { Logger.log('Deficiency failed: ' + e.message); }
-
-  var w = [], batches = getBatchesForItems(arr, w), batchLocs = {};
-  Logger.log('Batches: ' + batches.length);
-  batches.forEach(function(b){
-    (b.locations || []).forEach(function(lc){ batchLocs[lc] = true; });
-    Logger.log('  batch ' + b.batchnr + '  instock=' + b.instock + '  serial="' + serialOf(b) + '"  locations=' + JSON.stringify(b.locations));
-  });
-
-  Object.keys(batchLocs).forEach(function(lc){
-    Logger.log('  batch location "' + lc + '" -> ' +
-      (nameByCode[lc] ? 'IN chip list as "' + nameByCode[lc] + '"' : 'NOT in chip list (excluded/closed/mis-coded?)'));
-  });
-
-  try {
-    var all = moneoFetch('/stock.locations',
-      {fieldlist:['code','name','closedflag'], row_count:'500', request:{compuid:MONEO_APP_COMPUID}});
-    var recs = (all.result && all.result.records) ? all.result.records : [];
-    Logger.log('All locations (unfiltered): ' + recs.length);
-    Object.keys(batchLocs).forEach(function(lc){
-      var m = recs.filter(function(r){ return r.code === lc; })[0];
-      Logger.log('  "' + lc + '" full record: ' + (m ? ('name=' + m.name + ' closedflag=' + m.closedflag) : 'NOT FOUND at all'));
-    });
-  } catch (e) { Logger.log('Unfiltered location read failed: ' + e.message); }
-
-  Logger.log('=== Compare "tool total" vs "MONEO total". If they differ, the missing stock is in a location the per-location lookup never reached. ===');
-}
-
-
-/**
- * Proves the stock-quant response shape and that the parser reads it right.
- */
-function testStockRaw() {
-  var CODE = '94180A353', LOC = 'STOCK';   // edit if needed
-  var data = moneoMethod('stock.getStockQuantForItemList', [[CODE], LOC]);
-  Logger.log('RAW result: ' + JSON.stringify(data.result));
-  Logger.log('Parsed:     ' + JSON.stringify(getStockForItems([CODE], LOC)));
-
-  var two = moneoMethod('stock.getStockQuantForItemList', [[CODE, CODE], LOC]);
-  Logger.log('RAW (2x):   ' + JSON.stringify(two.result));
-  Logger.log('Parsed(2x): ' + JSON.stringify(getStockForItems([CODE, CODE], LOC)));
-}
+function csvCell(v){v=(v==null?'':String(v));return /[",\r\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v}
+
+/* ---------- Messages ---------- */
+function showMsg(t,cls){var m=$('msg');m.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><span>'+esc(t)+'</span>';m.className='msg '+cls}
+function hideMsg(){$('msg').className='msg';$('msg').style.display='none'}
+function showWarn(list){var w=$('warnBox');w.innerHTML='<b>Partial result</b><ul>'+list.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul>';w.className='msg warn'}
+function hideWarn(){$('warnBox').className='msg warn';$('warnBox').style.display='none'}
+function hideResults(){$('results').style.display='none';$('controls').style.display='none';$('efilter').style.display='none';$('summary').style.display='none'}
+function showEmpty(){$('empty').style.display='block'}
+function hideEmpty(){$('empty').style.display='none'}
+function clearForm(){['fItemCode','fItemName','fBatchNr','fSerialNr'].forEach(function(id){$(id).value=''});document.querySelectorAll('.chip').forEach(function(ch){ch.querySelector('input').checked=false;ch.classList.remove('on')});allOn=false;syncToggle();$('qfilter').value='';rawRows=[];hideMsg();hideWarn();hideResults();hideEmpty()}
+</script>
+</body>
+</html>
