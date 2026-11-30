@@ -48,6 +48,10 @@
     .chip.on .dot{background:var(--tag-txt)}
     .chip span{font-size:12.5px;font-weight:500;white-space:nowrap}
     .chip input{display:none}
+    .chip.used{border-style:dashed;color:var(--txt3)}
+    .chip.used.on{background:var(--amber-soft);border-color:var(--amber);color:var(--amber)}
+    .chip.used.on .dot{background:var(--amber)}
+    .loc-sep{width:1px;align-self:stretch;background:var(--border);margin:0 4px}
     .loc-msg{font-size:12.5px;color:var(--txt3);padding:10px 0}
     .actions{display:flex;align-items:center;gap:12px}
     .btn{font-family:'DM Sans',sans-serif;font-size:13.5px;font-weight:600;padding:11px 26px;border:none;border-radius:6px;cursor:pointer;display:flex;align-items:center;gap:7px;transition:background .15s,transform .1s}
@@ -252,15 +256,20 @@ function loadLocations(){
 function renderChips(locs){
   var g=$('locGrid');g.innerHTML='';
   if(!locs||!locs.length){g.innerHTML='<span class="loc-msg">No locations returned.</span>';return}
-  locs.forEach(function(loc){
-    var c=document.createElement('div');c.className='chip';
+  // Normal locations first; USED_UP-type locations last, behind a divider, never in "Select all".
+  var normal=locs.filter(function(l){return !l.usedUp}),used=locs.filter(function(l){return l.usedUp});
+  if(used.length&&normal.length)used=[{sep:true}].concat(used);
+  normal.concat(used).forEach(function(loc){
+    if(loc.sep){var sp=document.createElement('span');sp.className='loc-sep';g.appendChild(sp);return}
+    var c=document.createElement('div');c.className='chip'+(loc.usedUp?' used':'');
+    if(loc.usedUp)c.title='Consumed / done stock. Only counted when selected.';
     c.innerHTML='<input type="checkbox" value="'+esc(loc.code)+'"><span class="dot"></span><span>'+esc(loc.name)+'</span>';
     c.addEventListener('click',function(){var cb=c.querySelector('input');cb.checked=!cb.checked;c.classList.toggle('on',cb.checked);syncToggle()});
     g.appendChild(c);
   });
 }
-function toggleAll(){allOn=!allOn;document.querySelectorAll('.chip').forEach(function(ch){ch.querySelector('input').checked=allOn;ch.classList.toggle('on',allOn)});syncToggle()}
-function syncToggle(){var t=document.querySelectorAll('.chip input').length,c=document.querySelectorAll('.chip input:checked').length;allOn=t>0&&c===t;$('btnToggle').textContent=allOn?'Deselect all':'Select all'}
+function toggleAll(){allOn=!allOn;document.querySelectorAll('.chip:not(.used)').forEach(function(ch){ch.querySelector('input').checked=allOn;ch.classList.toggle('on',allOn)});syncToggle()}
+function syncToggle(){var t=document.querySelectorAll('.chip:not(.used) input').length,c=document.querySelectorAll('.chip:not(.used) input:checked').length;allOn=t>0&&c===t;$('btnToggle').textContent=allOn?'Deselect all':'Select all'}
 function selectedLocs(){return Array.prototype.map.call(document.querySelectorAll('.chip input:checked'),function(cb){return cb.value})}
 
 /* ---------- Search ---------- */
@@ -381,7 +390,7 @@ function renderBody(rows){
     var estat='';if(d!=null){if(d<0)estat='<span class="estat exp">Expired</span>';else if(d<=30)estat='<span class="estat soon">'+d+'d</span>'}
     // Min level is item-wide, so only compare it against the summed view.
     var low=(view.group==='roll'&&searchMode==='item'&&r.minlevel>0&&(r.onhand||0)<r.minlevel)?'<span class="lowpill" title="Below min level (sum of selected locations)">low</span>':'';
-    var usedUp=r.inclUsedUp?'<span class="usedpill" title="This batch also sits in USED_UP. MONEO does not split batch quantity by location, so this number may include used-up stock.">incl. used-up</span>':'';
+    var usedUp=r.inclUsedUp?'<span class="usedpill" title="This batch sits in both a stock location and USED_UP. MONEO does not split batch quantity by location, so this number may include used-up stock.">incl. used-up</span>':'';
     var availCls=r.available==null?'zero':(r.available>0?'pos':(r.available<0?'neg':'zero'));
     var availTxt=r.available==null?'—':fmtQty(r.available);
     var locCell=view.group==='roll'
